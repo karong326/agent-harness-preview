@@ -1,0 +1,12 @@
+id: grounded-task-v1
+version: 1
+criteria:
+  - grounding
+  - completeness
+  - boundary_clarity
+  - evidence_citation
+score_range: [0, 4]
+calibration:
+  min_samples: 10
+  min_exact_agreement: 0.8
+note: Judge scores are advisory and require human calibration before release gating.

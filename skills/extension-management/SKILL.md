@@ -1,0 +1,10 @@
+---
+name: extension-management
+description: 检查、创建、下载、版本管理、更新及回滚本账号的技能；检查和刷新已配置的MCP能力，不改变部署权限。
+---
+
+先使用list_skills和mcp_status了解已有能力及用户真实需求；现有能力足够时，不添加扩展。
+创建可复用个人技能时，通过prepare_skill生成已校验候选。使用社区技能时，先用web_search和web_open检查原始仓库及许可证，再用discover_skill_revision取得真实完整提交，随后以该SHA和精确子目录调用download_skill_candidate。check_skill_update将已安装技能记录的来源与该路径最新提交比较；需要更新时先暂存候选，再按要求申请启用审批。不得猜测提交，不得声称静态校验已经证明代码安全。下载与暂存不运行包脚本，也不安装依赖。
+说明候选用途、来源和预期变更。activate_skill、rollback_skill和deactivate_skill均需要审批，仅影响本账号后续新任务，保留旧版本且不改变运行中的快照。用skill_versions确定回滚目标。审批不是修改其他账号或共享部署配置的通用授权。
+MCP方面，mcp_status显示当前授权能力；refresh_mcp只重新连接已配置服务并核对冻结结构。set_mcp_tools仅能为本账号后续任务停用或恢复部署中已配置的工具，不能修改连接命令、凭据或审批要求。rollback_mcp_config恢复已保存的工具选择。
+新服务软件或权限扩展需要由操作者控制的部署变更。须明确报告这一边界，不得将刷新目录说成已安装或升级MCP程序。

@@ -1,0 +1,11 @@
+{
+  "objective": "调查并核验“DDR5 单条32GB 台式机内存”，数量 1。先使用完整规格搜索公开来源，阅读实际商品详情并追踪最终商家链接；搜索结果只作线索，必须核对规格、页面价格、优惠条件和采集时间。遇到空白、登录或验证页不得绕过，可请求用户提供可访问资料。使用证据工具保存原文，以 write_purchase_report 生成 purchase-list.json、purchase-report.md 和可点击的 purchase-report.html。不能证实的实付价、库存、运费和批量条件必须标为待确认，不得猜测；无法获得有效候选时如实报告阻碍。",
+  "inputs": {},
+  "checks": [
+    {"kind": "recorded_artifact", "path": "purchase-list.json"},
+    {"kind": "json_schema", "path": "purchase-list.json", "schema": {"type": "object", "required": ["status", "warning", "items"], "properties": {"status": {"const": "research_only"}, "warning": {"type": "string", "minLength": 1}, "items": {"type": "array", "minItems": 1, "maxItems": 20, "items": {"type": "object", "required": ["title", "specification", "url", "evidence_id", "quote", "unit_price", "quantity", "currency", "conditions", "unknowns", "price_status", "observed_at", "estimated_total"], "properties": {"title": {"type": "string", "minLength": 1}, "url": {"type": "string", "pattern": "^https?://"}, "unit_price": {"type": ["string", "null"]}, "quantity": {"type": "integer", "minimum": 1}, "price_status": {"enum": ["page_displayed", "unverified"]}, "unknowns": {"type": "array", "minItems": 1}, "evidence_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"}}}}}}},
+    {"kind": "contains", "path": "purchase-report.md", "expected": "不是结算承诺"},
+    {"kind": "exists", "path": "purchase-report.html"}
+  ],
+  "rubric": ""
+}

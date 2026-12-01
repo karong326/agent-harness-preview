@@ -1,0 +1,10 @@
+# Copy outside version control and pass using --env-file.
+# Generate long independent secrets. Use URL-safe database password characters.
+HARNESS_DATABASE_NAME=harness_preview
+HARNESS_DB_PASSWORD=
+HARNESS_MODEL=
+HARNESS_BASE_URL=
+HARNESS_API_KEY=
+HARNESS_JWT_SECRET=
+HARNESS_ACCESS_CODE=
+HARNESS_ADMIN_ACCESS_CODE=

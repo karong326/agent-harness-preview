@@ -1,0 +1,14 @@
+{
+    admin off
+}
+https://localhost {
+    tls internal
+    request_body {
+        max_size 55MB
+    }
+    header X-Content-Type-Options nosniff
+    header Referrer-Policy same-origin
+    reverse_proxy harness:8766 {
+        flush_interval -1
+    }
+}

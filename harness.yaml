@@ -1,0 +1,83 @@
+# 相对目录以此文件为基准。显式选择 LLM，不预设模型、厂商或业务服务。
+data_dir: runtime
+model:
+  provider: openai
+  model: ${HARNESS_MODEL}
+  base_url: ${HARNESS_BASE_URL}
+  api_key_env: HARNESS_API_KEY
+  temperature: 0.7
+  # 工具/任务契约常占约2.2万token，64K为实际工作留出空间，避免每几步就重复摘要。
+  context_tokens: 65536
+  max_output_tokens: 8192
+  timeout: 180
+  trust_env: false
+  structured_output_method: function_calling
+  extra_body:
+    enable_thinking: true
+reviewer:
+  provider: openai
+  model: ${HARNESS_MODEL}
+  base_url: ${HARNESS_BASE_URL}
+  api_key_env: HARNESS_API_KEY
+  temperature: 0
+  context_tokens: 32768
+  max_output_tokens: 8192
+  timeout: 60
+  trust_env: false
+  structured_output_method: json_mode
+  extra_body:
+    enable_thinking: false
+checkpoint: sqlite
+postgres_dsn_env: HARNESS_POSTGRES_DSN
+max_model_calls: 100
+max_tool_calls: 200
+max_revisions: 2
+console_events: true
+approve_tools: []
+commands: {}
+mcp:
+  task_file_read:
+    connection:
+      transport: stdio
+      command: '@harness-python'
+      args: ['-m', 'agent_harness.tooling.file_server']
+    workspace_env: HARNESS_MCP_WORKSPACE
+    tools: [file_details, find_in_files]
+    approval: false
+    mutating: false
+  task_file_changes:
+    connection:
+      transport: stdio
+      command: '@harness-python'
+      args: ['-m', 'agent_harness.tooling.file_server']
+    workspace_env: HARNESS_MCP_WORKSPACE
+    tools: [move_file, archive_file, archive_files, restore_file]
+    approval: true
+search_api:
+  provider: tavily
+  enabled: true
+  api_key_env: HARNESS_TAVILY_API_KEY
+  max_results: 5
+  max_searches: 4
+search_providers:
+  - name: smzdm
+    url_template: 'https://search.smzdm.com/?c=home&s={query}'
+    priority: 10
+  - name: bing
+    url_template: 'https://www.bing.com/search?q={query}'
+    priority: 5
+jina:
+  enabled: true
+  api_key_env: HARNESS_JINA_API_KEY
+  timeout: 40
+skills_dir: skills
+tool_factories: ['agent_harness.research:create_tools', 'agent_harness.artifacts.tabular:create_tools']
+agents:
+  - name: inspector
+    description: 检查源文件或已有产物，返回有证据支持的发现。
+    instructions: 读取指定文件，报告实际观察到的事实、差异和证据路径。不得声称完成了实际未开展的核查。
+    tools: [read_text, read_document, list_files, query_data, web_open, web_evidence]
+  - name: worker
+    description: 通过读取和写入工作区文件，完成任务中边界明确的部分。
+    instructions: 使用工具完成受委派的目标，返回修改的文件路径、简明决策及未解决的问题。
+    tools: [read_text, read_document, write_text, replace_text, write_document, write_spreadsheet, list_files, query_data, export_query, search_products, web_search, web_open, web_follow, web_evidence, write_purchase_report, write_comparison_report]

@@ -1,0 +1,12 @@
+---
+name: document-delivery
+description: 生成用户要求的DOCX、PDF、XLSX或文本交付文件，并在报告前检查实际文件内容。
+---
+
+使用用户要求的格式。除非有实际用途或用户要求，不生成额外版本。
+DOCX或PDF使用write_document；XLSX使用write_spreadsheet；文本、CSV、JSON使用write_text。不得把纯文本内容保存为二进制格式的扩展名。
+write_document的content参数应为可读正文或Markdown标题、段落，不得传入Word XML、OOXML、HTML、base64或文档包代码；工具会创建真实文件结构。
+DOCX和PDF中的Markdown竖线表格需提供分隔行，工具会生成真实表格；粗体文本会转成格式。不得用ASCII或Unicode框线字符手绘表格。read_document会返回DOCX的structure.table_count和表头，须据这些真实结构确认表格，不能只凭扁平提取文本判断版式。不得仅因预览像纯文本就反复重建正确文件。PDF独立生成，不是与Word逐像素一致的转换。
+多步骤工作先发布简明的公开计划。生成每份二进制文件后调用read_document；文本表格使用read_text或query_data。对照最新要求与已确认答复检查实际内容，包括汇总、单位及文档和表格的一致性。
+write_spreadsheet中类似公式的字符串会作为普通文本保存，不得声称已经计算公式。源工作簿的公式缺少缓存值时，说明这一限制，不得以0代替。
+使用publish_work发布有意义且经核对的发现；使用publish_result提交实用的最终报告、文件和剩余限制。解析成功、文件存在不代表业务内容正确，最终独立复核由Harness执行。

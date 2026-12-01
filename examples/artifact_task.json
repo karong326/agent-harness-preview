@@ -1,0 +1,11 @@
+{
+  "user_id": "local-learner",
+  "objective": "读取 notes.txt，将其中的两条事实写成 result.json，结构为 {\"facts\":[...]}。保持原文。先列一个简短计划，使用工具写文件并检查，完成后报告产物路径。",
+  "inputs": {"notes.txt": "任务需要明确验收标准。\n工具调用需要记录实际结果。\n"},
+  "checks": [
+    {"kind": "json_schema", "path": "result.json", "schema": {
+      "type": "object", "required": ["facts"], "additionalProperties": false,
+      "properties": {"facts": {"const": ["任务需要明确验收标准。", "工具调用需要记录实际结果。"]}}
+    }}
+  ]
+}

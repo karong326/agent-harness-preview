@@ -1,0 +1,66 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: ${HARNESS_DATABASE_NAME:?Set a dedicated database name}
+      POSTGRES_USER: harness
+      POSTGRES_PASSWORD: ${HARNESS_DB_PASSWORD:?Generate a URL-safe random password}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -U harness -d "$${POSTGRES_DB}"']
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  redis:
+    image: redis:7-alpine
+    command: [redis-server, --appendonly, 'yes']
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  harness:
+    build:
+      context: ../..
+      dockerfile: examples/deployment/Dockerfile
+    environment:
+      HARNESS_POSTGRES_DSN: postgresql+asyncpg://harness:${HARNESS_DB_PASSWORD}@postgres:5432/${HARNESS_DATABASE_NAME}
+      HARNESS_DATABASE_NAME: ${HARNESS_DATABASE_NAME}
+      HARNESS_REDIS_URL: redis://redis:6379/0
+      HARNESS_MODEL: ${HARNESS_MODEL:?Set a tool-capable model}
+      HARNESS_BASE_URL: ${HARNESS_BASE_URL:?Set model endpoint}
+      HARNESS_API_KEY: ${HARNESS_API_KEY:?Set model key}
+      HARNESS_JWT_SECRET: ${HARNESS_JWT_SECRET:?Generate at least 32 random bytes}
+      HARNESS_ACCESS_LOGIN_ENABLED: 'true'
+      HARNESS_ACCESS_CODE: ${HARNESS_ACCESS_CODE:?Set user code}
+      HARNESS_ADMIN_ACCESS_CODE: ${HARNESS_ADMIN_ACCESS_CODE:?Set a different admin code}
+      HARNESS_EMAIL_LOGIN_ENABLED: 'false'
+    volumes:
+      - runtime-data:/app/runtime
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+  proxy:
+    image: caddy:2
+    ports:
+      - '127.0.0.1:8770:443'
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      harness:
+        condition: service_healthy
+    restart: unless-stopped
+volumes:
+  postgres-data:
+  redis-data:
+  runtime-data:
+  caddy-data:
+  caddy-config:

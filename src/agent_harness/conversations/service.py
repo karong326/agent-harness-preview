@@ -19,7 +19,7 @@ from agent_harness.conversations.capabilities import (
     IncompleteCapabilityInput,
     ShoppingRequest,
 )
-from agent_harness.conversations.routing import explicit_clarification
+from agent_harness.conversations.confirmations import ConfirmationError, check_submission, confirmation_items, next_confirmation
 from agent_harness.conversations.contracts import ConversationContext, RouteDecision, RouteMode
 from agent_harness.conversations.graph import build_conversation_graph
 from agent_harness.conversations.task_requirements import PlannedOutputs, TaskRequirements
@@ -61,8 +61,11 @@ class TurnNotFound(LookupError):
 
 
 from agent_harness.conversations.model_providers import build_model_route_provider, build_model_requirements_provider, build_model_responder
-from agent_harness.conversations.revisions import retry_without_changes, revision_outputs
-from agent_harness.conversations.delivery import delivered_artifacts, run_delivery
+from agent_harness.conversations.revisions import (
+    WITHDRAWAL_QUESTION, remaining_revision_contract, restrict_revision_plan,
+    restored_outputs, retry_without_changes, revision_outputs, revision_withdrawals,
+)
+from agent_harness.conversations.delivery import accepted_artifacts, delivered_artifacts, run_delivery
 from agent_harness.conversations.jobs import ApplicationJobs
 
 
@@ -204,15 +207,16 @@ class ConversationService:
                 "waiting" if run_status == "waiting" else 'cancelled' if run_status == 'cancelled' else "failed"
             )
             answer = run_delivery(inspected, rejected=self._run_rejected(turn.run_id))
+            artifacts = accepted_artifacts(inspected) if status == 'succeeded' else delivered_artifacts(inspected)
             await self.repository.complete_turn(
                 user_id, turn.id, answer, status=status,
                 execution_summary={"run_id": turn.run_id, "status": run_status,
-                                   "artifacts": delivered_artifacts(inspected)},
+                                   "artifacts": artifacts},
             )
             await self.event_bus.publish(
                 user_id, turn.conversation_id, turn.id, "delivery",
                 {"content": answer, "run_id": turn.run_id, "status": run_status,
-                 "artifacts": delivered_artifacts(inspected)},
+                 "artifacts": artifacts},
             )
             if status == "succeeded":
                 await self._project_research(user_id, turn.conversation_id, turn.id, turn.run_id)
@@ -371,6 +375,7 @@ class ConversationService:
                 revision_of = {'turn_id':str(source.id),'turn_number':source.turn_number}
         raw = requirements.model_dump(mode='json', exclude={'client_request_id'})
         task_of = None
+        inherited = {}
         if revision_of:
             source = await self.repository.get_owned_turn(user_id, UUID(revision_of['turn_id']), conversation_id)
             if source is None:
@@ -378,9 +383,13 @@ class ConversationService:
             if display_question and retry_without_changes(display_question):
                 planning_request=(source.execution_summary or {}).get('_planning_request') or source.question
             task_of = (source.execution_summary or {}).get('task_of') or revision_of
+            items = confirmation_items(source)
+            if items:
+                inherited = {'_confirmation_items':items, 'requirements_version':
+                             (source.execution_summary or {}).get('requirements_version',1)+1}
         turn = await self.repository.allocate_turn(
             user_id, conversation_id, client_request_id, display_question or requirements.objective.strip(),
-            execution_summary={'_request_requirements': raw,
+            execution_summary={**inherited, '_request_requirements': raw,
                                '_planning_request':planning_request,
                                '_supplied_input_paths':list(requirements.inputs),
                                'task_requirements': self._public_requirements(requirements),
@@ -403,6 +412,9 @@ class ConversationService:
         '本次更新持久化后，让上一修订在安全边界结束执行。'
         revision = (turn.execution_summary or {}).get('revision_of')
         if revision:
+            revision_context = await self._work_contract_context(user_id, turn)
+            if revision_context.get('withdrawal_question'):
+                return await self._process_task_intake(user_id, turn)
             source = await self.repository.get_owned_turn(user_id, UUID(revision['turn_id']), turn.conversation_id)
             if source is None:
                 await self.repository.complete_turn(user_id, turn.id, '原任务已不存在，补充未执行。', status='failed')
@@ -423,7 +435,8 @@ class ConversationService:
             if source and source.run_id:
                 summary=turn.execution_summary or {}
                 requirements=TaskRequirements.model_validate(summary['_request_requirements'])
-                copied=self._carry_revision_artifacts(user_id,source,requirements.inputs)
+                copied=self._carry_revision_artifacts(user_id,source,requirements.inputs,
+                    exclude=revision_context.get('withdrawn_outputs', ()))
                 if copied!=requirements.inputs:
                     requirements=TaskRequirements.model_validate({**requirements.model_dump(),'inputs':copied})
                     await self.repository.update_intake(user_id,turn.id,requirements.model_dump(mode='json'),self._public_requirements(requirements))
@@ -531,7 +544,7 @@ class ConversationService:
             raise ValueError('文档加载不可用')
         return self.material_service.resolve(user_id, requirements)
 
-    def _carry_revision_artifacts(self,user_id,source,inputs):
+    def _carry_revision_artifacts(self,user_id,source,inputs,*,exclude=()):
         '前一轮执行结束后，对其声明的文本产物创建快照。'
         root_fn=getattr(self.harness.ledger,'artifact_root',None)
         if not root_fn:
@@ -543,6 +556,10 @@ class ConversationService:
         area=Workspace(root_fn(source.run_id))
         copied=dict(inputs)
         old_inputs=detail['task'].get('inputs',{})
+        for path in exclude:
+            for key in (path, 'prior-output/'+path+'.txt'):
+                if copied.get(key)==old_inputs.get(key):
+                    copied.pop(key,None)
         from agent_harness.tooling.file_server import archived_paths, matches_archived_content
         for path in archived_paths(area):
             if (path in copied and (copied[path]==old_inputs.get(path)
@@ -550,7 +567,7 @@ class ConversationService:
                 copied.pop(path,None)
         for item in delivered_artifacts(detail):
             path=item['path']
-            if path in copied and copied[path]!=old_inputs.get(path):
+            if path in exclude or (path in copied and copied[path]!=old_inputs.get(path)):
                 continue
             file=area.path(path)
             if not file.is_file():
@@ -641,6 +658,18 @@ class ConversationService:
         requirements = requirements.model_copy(update={'objective': objective})
         state = {'user_id': str(user_id), 'conversation_id': str(turn.conversation_id),
                  'turn_id': str(turn.id), 'question': objective}
+        revision_context = None
+        if (turn.execution_summary or {}).get('revision_of'):
+            revision_context = await self._work_contract_context(user_id, turn)
+            if revision_context.get('withdrawal_question'):
+                return await self.clarify_node({**state, 'clarification_question': revision_context['withdrawal_question']})
+            withdrawn = revision_context.get('withdrawn_outputs', ())
+            if withdrawn or revision_context.get('withdrawal_history'):
+                outputs = [item for item in requirements.outputs if item.path not in withdrawn]
+                requirements = requirements.model_copy(update={'outputs': outputs})
+                await self.repository.update_intake(user_id, turn.id,
+                    requirements.model_dump(mode='json'), self._public_requirements(requirements),
+                    withdrawn_outputs=withdrawn)
         await self._progress(state, 'route', 'started', '整理当前请求',
                              '正在读取会话上下文并按所选模式处理。')
         context = await self.context_builder.build(user_id, turn.conversation_id, objective)
@@ -648,13 +677,14 @@ class ConversationService:
             'task_requirements': self._public_requirements(requirements),
             'attachments': self._attachment_context(requirements.inputs)})
         await self._context_progress(state, context, requirements.inputs)
-        clarification = None if (turn.execution_summary or {}).get('_clarification_answers') else (
-            explicit_clarification(requirements.objective)
-            or explicit_clarification(requirements.quality_requirements))
+        confirmation = next_confirmation(turn)
         if requirements.mode == 'chat':
             decision = RouteDecision(route='respond', reason='用户选择交流模式')
-        elif clarification is not None:
-            decision = clarification
+        elif confirmation is not None:
+            decision = RouteDecision(route='clarify', reason='用户要求执行前确认',
+                                     clarification_question=confirmation['prompt'][:1000])
+        elif any(item['kind']=='plan' and item['status']=='pending' for item in confirmation_items(turn)):
+            decision = RouteDecision(route='execute',reason='先拟定待批准的任务计划',capability='generic_artifact')
         elif requirements.mode == 'task' or requirements.outputs:
             decision = RouteDecision(route='execute', reason='按任务目标执行', capability='generic_artifact')
             # 明确交付物用于选择执行，不用于创建新任务身份。
@@ -723,7 +753,7 @@ class ConversationService:
             contract_context=None
             contract_plan=None
             if getattr(self.requirements_provider,'supports_work_contract',False):
-                contract_context=await self._work_contract_context(user_id,turn)
+                contract_context=revision_context or await self._work_contract_context(user_id,turn)
             if not requirements.outputs or contract_context is not None:
                 await self._progress(state, 'planning', 'started', '整理交付要求',
                                      '根据本轮目标与提供资料确定交付文件和复核条件。')
@@ -737,7 +767,18 @@ class ConversationService:
                         **({'contract_context':contract_context} if contract_context is not None else {})})
                     if inspect.isawaitable(proposal):
                         proposal = await proposal
+                    withdrawn = (revision_context or {}).get('withdrawn_outputs', ())
+                    if withdrawn:
+                        if hasattr(proposal, 'model_dump'):
+                            proposal = proposal.model_dump()
+                        proposal = restrict_revision_plan(proposal, withdrawn)
                     plan = PlannedOutputs.model_validate(proposal)
+                    if withdrawn:
+                        planned_paths = {item.path for item in plan.outputs}
+                        retained = {item.path: item for item in requirements.outputs}
+                        plan = plan.model_copy(update={'outputs': [
+                            *(retained.get(item.path, item) for item in plan.outputs),
+                            *(item for item in requirements.outputs if item.path not in planned_paths)]})
                     contract_plan=plan
                     requirements = TaskRequirements.model_validate({
                         **requirements.model_dump(), 'outputs': [item.model_dump() for item in plan.outputs]})
@@ -769,7 +810,9 @@ class ConversationService:
                 contract=merge_contract(contract_context['previous'],contract_context['current_request'],
                     contract_plan.work_delta,contract_context['existing_paths'],source_inputs=requirements.inputs,
                     request_date=contract_context.get('request_date'))
-                task=task.model_copy(update={'work_contract':contract})
+                # Include contract-derived checks before freezing the approvable task.
+                task = Task.model_validate({**task.model_dump(mode='json', by_alias=True),
+                                            'work_contract': contract})
             frozen = await self.repository.freeze_task(user_id, turn.id,
                 task.model_dump(mode='json', by_alias=True), self._public_requirements(requirements))
             task = Task.model_validate(frozen)
@@ -801,11 +844,19 @@ class ConversationService:
     async def _work_contract_context(self,user_id,turn):
         '只读取当前用户前一轮的冻结要求，不读取其答复。'
         current=await self.get_turn(user_id,turn.id)
-        previous={};paths=[];source=None;task={}
+        previous={};paths=[];declared=[];source=None;task={}
+        prior_withdrawals = None
         async for candidate in self._revision_ancestors(user_id,current):
             source=candidate
+            summary=candidate.execution_summary or {}
+            if prior_withdrawals is None and '_withdrawn_outputs' in summary:
+                prior_withdrawals = set(summary['_withdrawn_outputs'])
+            if not declared:
+                declared=[row['path'] for row in (summary.get('_request_requirements') or {}).get('outputs', [])]
             task=(source.execution_summary or {}).get('_request_task') or {}
             if task:
+                if not declared:
+                    declared=[row['path'] for row in task.get('checks',[]) if row.get('path')]
                 previous=task.get('work_contract',{})
                 if source.run_id:
                     ledger=getattr(self.harness,'ledger',None)
@@ -826,13 +877,24 @@ class ConversationService:
             previous={'revision':0,'active':[{'id':'req-legacy-'+str(source.id),
                 'topic':'原任务要求（旧任务迁移）','quote':quote,'revision':0}], 'superseded':[]}
         request=(turn.execution_summary or {}).get('_planning_request') or turn.question
-        for answer in (turn.execution_summary or {}).get('_clarification_answers',[]):
+        answers=(turn.execution_summary or {}).get('_clarification_answers',[])
+        known_outputs = [*declared, *sorted(prior_withdrawals or ())]
+        withdrawn, question = revision_withdrawals(request, known_outputs, answers) if source else (set(), '')
+        if prior_withdrawals:
+            resumed_outputs = {row['path'] for row in ((turn.execution_summary or {}).get('_request_requirements') or {}).get('outputs', [])}
+            restored = restored_outputs(request, prior_withdrawals) | resumed_outputs.intersection(prior_withdrawals)
+            withdrawn |= prior_withdrawals - restored
+        previous = remaining_revision_contract(previous, withdrawn, known_outputs)
+        paths = [path for path in paths if path not in withdrawn]
+        for answer in answers:
             request+='\n人工答复：'+answer['answer']
         # 使用已持久化的发言时间；桌面服务采用中国用户时区，不用执行时钟重新解释旧消息。
         from zoneinfo import ZoneInfo
         question_at=getattr(current,'question_at',None)
         request_date=question_at.astimezone(ZoneInfo('Asia/Shanghai')).date().isoformat() if question_at else None
-        return {'previous':previous,'existing_paths':paths,'current_request':request,'request_date':request_date}
+        return {'previous':previous,'existing_paths':paths,'current_request':request,'request_date':request_date,
+                'withdrawn_outputs':sorted(withdrawn),'withdrawal_question':question,
+                'withdrawal_history':prior_withdrawals is not None}
 
     async def _intake_superseded(self, user_id, turn):
         current = await self.repository.get_owned_turn(user_id,turn.id,turn.conversation_id)
@@ -909,17 +971,45 @@ class ConversationService:
                 Workspace(self.harness.ledger.artifact_root(run_id)),expected)
             if copied:self.harness.ledger.emit(run_id,'revision_binary_artifacts',source_run_id=source.run_id,artifacts=copied)
 
+    async def _await_required_confirmation(self, user_id, turn, task):
+        # A routed decision, planned task or restored frozen task can be stale.
+        # Always use the latest owned turn before either Run creation path.
+        current = await self.get_turn(user_id, turn.id)
+        planned_version = (turn.execution_summary or {}).get('requirements_version', 1)
+        current_version = (current.execution_summary or {}).get('requirements_version', 1)
+        if current.run_id or current_version != planned_version:
+            return current
+        summary = current.execution_summary or {}
+        if any(item['kind']=='plan' for item in confirmation_items(current)):
+            snapshot=task.model_dump(mode='json',by_alias=True)
+            frozen=summary.get('_request_task')
+            if frozen is None:
+                await self.repository.freeze_task(user_id,turn.id,snapshot,summary.get('task_requirements') or {})
+                current=await self.get_turn(user_id,turn.id)
+                frozen=(current.execution_summary or {}).get('_request_task')
+            if frozen != snapshot:
+                raise ValueError('当前编译任务与审批计划不同，请根据最新要求重新规划。')
+        item = next_confirmation(current)
+        if item is None:
+            return None
+        await self.clarify_node({'user_id':str(user_id), 'turn_id':str(turn.id),
+            'conversation_id':str(turn.conversation_id), 'clarification_question':item['question']})
+        return await self.get_turn(user_id,turn.id)
+
     async def _execute_submitted_task(self, user_id, turn, task):
         '创建与执行由应用负责，不依赖 HTTP 协程。'
         if await self._intake_superseded(user_id,turn):
             return await self._cancel_superseded_intake(user_id,turn)
-        await self.repository.set_turn_route(user_id, turn.id, RouteDecision(
-            route='execute', reason='按你确认的任务要求执行', capability='generic_artifact'
-        ), status='queued')
         try:
             async with self._control_locks.setdefault(turn.id, asyncio.Lock()):
                 if await self._intake_superseded(user_id,turn):
                     return await self._cancel_superseded_intake(user_id,turn)
+                waiting = await self._await_required_confirmation(user_id,turn,task)
+                if waiting is not None:
+                    return waiting
+                await self.repository.set_turn_route(user_id, turn.id, RouteDecision(
+                    route='execute', reason='按你确认的任务要求执行', capability='generic_artifact'
+                ), status='queued')
                 run_id = await asyncio.to_thread(self.harness.create, task)
                 await self._carry_revision_archive(user_id,turn,run_id)
                 await self.repository.set_turn_run(user_id, turn.id, run_id, status='queued')
@@ -977,6 +1067,8 @@ class ConversationService:
         if requirements is not None:
             requirements = self._resolve_materials(user_id, requirements)
         turn = await self.repository.get_owned_turn(user_id, turn_id, conversation_id)
+        if turn is not None:
+            check_submission(turn,decision)
         if turn is not None and not turn.run_id and turn.status == 'waiting':
             pending = (turn.execution_summary or {}).get('pending_input')
             answer = decision.get(pending['id']) if pending and isinstance(decision, dict) else None
@@ -987,10 +1079,19 @@ class ConversationService:
             claimed = await self.repository.consume_clarification(
                 user_id, conversation_id, turn_id, pending['id'], answer, **kwargs)
             if claimed is None:
+                if pending.get('confirmation_id'):
+                    latest = await self.repository.get_owned_turn(user_id,turn_id,conversation_id)
+                    if latest is not None:
+                        check_submission(latest,decision)
+                    raise ConfirmationError('confirmation_stale','待确认事项已更新。')
                 raise TurnNotFound('待答问题已处理')
+            if claimed.status=='cancelled' and (claimed.execution_summary or {}).get('confirmation_denial'):
+                await self.event_bus.publish(user_id,conversation_id,turn_id,'answer_completed',
+                    {'content':claimed.answer,'status':'cancelled'})
+                return claimed
             async def notify_resumption():
                 await self.event_bus.publish(user_id, conversation_id, turn_id, 'human_response',
-                    {'request_id': pending['id'], 'request_type':'question', 'question': pending['value']['question'], 'decision': answer})
+                    {'request_id': pending['id'], 'request_type':('action_confirmation' if pending.get('confirmation_kind') in {'action','plan'} else 'question'), 'question': pending['value']['question'], 'decision': answer})
                 await self.event_bus.publish(user_id, conversation_id, turn_id, 'clarification_resumed', {})
                 await self._progress({'user_id':str(user_id),'conversation_id':str(conversation_id),'turn_id':str(turn_id)},
                     'human_input', 'completed', '已收到人工补充', '确认问题：' + pending['value']['question'] + '\n你的补充：' + answer)
@@ -1049,7 +1150,11 @@ class ConversationService:
 
     async def _continue_claimed_intake(self, user_id, turn):
         '使用持久化的答复和要求，重启后亦然。'
-        if (turn.execution_summary or {}).get('_request_requirements'):
+        summary = turn.execution_summary or {}
+        if summary.get('_request_requirements'):
+            answers = summary.get('_clarification_answers', [])
+            if summary.get('revision_of') and answers and answers[-1]['question'].startswith(WITHDRAWAL_QUESTION):
+                return await self._drain_revision_and_start(user_id, turn)
             return await self._process_task_intake(user_id, turn)
         return await self.process_turn(user_id, turn.id)
 
@@ -1063,12 +1168,14 @@ class ConversationService:
             user_id, conversation_id, state["question"]
         )
         await self._context_progress(state, context)
-        clarification = None if (turn.execution_summary or {}).get('_clarification_answers') else (
-            explicit_clarification(turn.question))
+        confirmation = next_confirmation(turn)
         if state["mode"] == "chat":
             decision = RouteDecision(route="respond", reason="用户选择交流模式")
-        elif clarification is not None:
-            decision = clarification
+        elif confirmation is not None:
+            decision = RouteDecision(route='clarify', reason='用户要求执行前确认',
+                                     clarification_question=confirmation['prompt'][:1000])
+        elif any(item['kind']=='plan' and item['status']=='pending' for item in confirmation_items(turn)):
+            decision = RouteDecision(route='execute',reason='先拟定待批准的任务计划',capability='generic_artifact')
         elif self._literal_file_request(state["question"]):
             decision = RouteDecision(
                 route="execute", reason="文件名和精确内容已明确",
@@ -1207,9 +1314,10 @@ class ConversationService:
             '候选商品链接':'你已有候选商品，还是希望我先查找合适的选项？',
             '交付文件或具体任务目标':'你希望得到什么结果，或者解决哪个具体问题？',
         }
-        question = state.get('clarification_question','').strip()
+        confirmation = next_confirmation(turn)
+        question = confirmation['question'] if confirmation else state.get('clarification_question','').strip()
         # 技术标识符留在内部，绝不拼接任意模型键。
-        if question and not re.search(r'\b[a-zA-Z]+(?:_[a-zA-Z]+)+\b',question):
+        if confirmation or question and not re.search(r'\b[a-zA-Z]+(?:_[a-zA-Z]+)+\b',question):
             answer=question
         else:
             items=list(dict.fromkeys(questions[field] for field in fields if field in questions))
@@ -1217,9 +1325,21 @@ class ConversationService:
         await self._answer_event(state, "answer_delta", {"content": answer})
         await self._progress(state, 'clarify', 'completed', '已列出待补充要求',
                              '请根据回复补充信息；本阶段未调用执行工具或浏览器查询。')
+        items = confirmation_items(turn)
         pending = {'id': str(uuid4()), 'value': {'type': 'question', 'question': answer}}
+        summary = {'pending_input':pending}
+        if confirmation:
+            pending['confirmation_id'] = confirmation['id']
+            pending['requirements_version'] = confirmation['version']
+            pending['confirmation_kind'] = confirmation['kind']
+            if confirmation.get('action_scope'):
+                pending['action_scope'] = confirmation['action_scope']
+            if confirmation.get('plan_digest'):
+                pending['plan_digest'] = confirmation['plan_digest']
+                pending['value']['plan'] = confirmation['plan']
+            summary['_confirmation_items'] = items
         await self.repository.complete_turn(UUID(state['user_id']), UUID(state['turn_id']),
-            answer, status='waiting', execution_summary={'pending_input': pending})
+            answer, status='waiting', execution_summary=summary)
         await self._answer_event(state, 'clarification_waiting', {'content': answer, 'pending_input': pending})
         return {'answer': answer, 'status': 'waiting'}
 
@@ -1313,6 +1433,9 @@ class ConversationService:
             if await self._intake_superseded(user_id,turn):
                 result=await self._cancel_superseded_intake(user_id,turn)
                 return {'answer':result.answer,'status':'cancelled'}
+            waiting = await self._await_required_confirmation(user_id,turn,task)
+            if waiting is not None:
+                return {'status':waiting.status,'answer':waiting.answer}
             run_id = self.harness.create(task)
             await self.repository.set_turn_run(user_id, turn.id, run_id, status="queued")
         result = await self._finish_run(user_id, turn, run_id)
@@ -1448,6 +1571,7 @@ class ConversationService:
         }.get(run_status, "failed")
         answer = run_delivery(inspected, rejected=approval_rejected or
                               self._run_rejected(run_id))
+        artifacts = accepted_artifacts(inspected) if status == 'succeeded' else delivered_artifacts(inspected)
         try:
             human_answers = self._run_human_inputs(run_id)
         except Exception as exc:
@@ -1460,7 +1584,7 @@ class ConversationService:
             status=status,
             execution_summary={
                 "run_id": run_id, "status": run_status,
-                "artifacts": delivered_artifacts(inspected),
+                "artifacts": artifacts,
                 "error": execution_error, "_human_inputs": human_answers,
                 "review_retryable":inspected.get('review_retryable',False),
             },
@@ -1470,7 +1594,7 @@ class ConversationService:
             user_id, turn.conversation_id, turn.id, "delivery",
             {"content": answer, "run_id": run_id, "status": run_status,
              "turn_status":status,"review_retryable":inspected.get('review_retryable',False),
-             "artifacts": delivered_artifacts(inspected)},
+             "artifacts": artifacts},
         )
         if status == "succeeded":
             await self._project_research(user_id, turn.conversation_id, turn.id, run_id)

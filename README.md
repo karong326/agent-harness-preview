@@ -1,6 +1,21 @@
 # Agent Harness
 
-Agent Harness 将自然语言任务变成可以暂停、恢复、检查并交付文件的执行流程。本仓库为个人工程预览版，展示 Agent 编排、上下文与运行时实现。
+Agent Harness 将自然语言需求转化为可以暂停、恢复、检查并交付文件的任务。我在实习期间负责内部 Agent Harness 的后端与核心流程设计实现，并完成 Vue 3 演示界面。这个个人工程预览版基于上述项目实践，在离职后独立完成，并继续完善前端、交互和相关实现。
+
+## 任务路径与阅读入口
+
+先体验库存任务，沿同一轮次查看待答、执行、验收和下载。普通多步骤任务先发布目标、步骤、预期产物和验收方式，然后按契约执行。用户显式要求等待时，服务端按已登记的事项执行以下控制。
+
+- **业务参数。** “先问一下我的阈值，我回复后再执行。”会进入待答。两项以上的要求逐项提交，当前必需项都有效答复后才创建 Run。
+- **范围与计划。** “执行前请和我确认首批范围，得到我的同意后再运行。”先收集范围，再等待独立批准。“先给我看计划，等我批准后再执行。”会在受理阶段展示从当前任务及检查条件生成的计划，并绑定计划摘要与要求版本。有效批准前无执行 Run。“不同意，先别执行。”会保留拒绝结果并结束本轮。
+- **交付修订。** 在关联轮次明确撤销某个交付文件时，本轮只验收当前要求中的文件。原轮次的历史交付可按原权限查看。页面按当前 Run 的验收清单显示下载，下载时校验文件指纹。具体实现见 [修订目标解析](src/agent_harness/conversations/revisions.py)、[交付清单](src/agent_harness/conversations/delivery.py) 和 [真实存储 HTTP 回归](tests/test_real_storage_http.py)。
+- **受控工具。** 外发、权限变更等配置为需审批的动作，继续在工具执行前检查具体目标和参数。出现未知操作结果时使用独立的核实流程。
+
+- [前置确认](src/agent_harness/conversations/confirmations.py) · [持久化与事务认领](src/agent_harness/conversations/repository.py) · [确认回归](tests/test_conversation_service.py)
+- [会话图](src/agent_harness/conversations/graph.py) · [Run 图](src/agent_harness/engine/graph.py) · [任务契约](src/agent_harness/tasks/work_contract.py) · [运行上下文](src/agent_harness/tasks/context_snapshot.py) · [工具权限与计划](src/agent_harness/engine/middleware.py) · [审批与恢复测试](tests/test_integrations.py)
+- [工作区与原子写入](src/agent_harness/artifacts/workspace.py) · [工作簿核算](src/agent_harness/validation/checks.py) · [XLSX 和 DOCX 的独立交付验收](tests/test_expense_delivery.py)
+- [MCP 白名单和 schema 检查](src/agent_harness/extensions/mcp.py) · [Skills 审批与回滚](src/agent_harness/extensions/skill_management.py)
+- [真实存储 HTTP 验证](tests/test_real_storage_http.py) 覆盖 Redis 登录、建 Run 前的多确认项恢复，以及运行中待答时重启应用，从 PostgreSQL checkpoint 恢复并下载已验收文件。另有 SSE 事件与产物哈希检查。
 
 ## 运行与验证
 
@@ -25,7 +40,7 @@ Copy-Item .env.example .env
 npm --prefix frontend test
 ~~~
 
-使用新输出路径重跑离线评测。CI 检查见 [工作流](.github/workflows/check.yml)。
+使用新输出路径重跑离线评测。[CI 工作流](.github/workflows/check.yml) 包含 Windows 离线检查和使用临时 PostgreSQL、Redis 的真实存储作业。真实存储作业要求测试实际执行，XML 在运行器内用于检查跳过项。
 
 `agent_harness.cli eval score <batch>` 从原始快照重新评分，不调用模型或工具。`eval compare <left> <right> --output <file>` 比对两批试验，要求数据指纹、评分器版本、用例环境及试验键一致。外部业务用例可以显式传给 [业务评测入口](evals/run_business_preview.py)，该入口还接收独立的期望答案。门禁需要每项参与评分的试验都计入，且每项指标至少累计两条可评分试验。固定脚本和真实模型需分别评测。
 

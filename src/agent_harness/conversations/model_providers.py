@@ -172,6 +172,10 @@ def build_model_requirements_provider(model, *, timeout_seconds=None, prompt_sto
                     else:
                         raise ValueError('交付计划无效')
                 original_candidate=candidate.model_dump() if hasattr(candidate,'model_dump') else candidate
+                withdrawn = (contract_context or {}).get('withdrawn_outputs', ())
+                if withdrawn:
+                    from agent_harness.conversations.revisions import restrict_revision_plan
+                    candidate = restrict_revision_plan(original_candidate, withdrawn)
                 if contract_context is not None and isinstance(candidate,dict) and candidate.get('work_delta'):
                     from agent_harness.tasks.work_contract import compile_model_contract
                     candidate={**candidate,'work_delta':compile_model_contract(candidate['work_delta'],

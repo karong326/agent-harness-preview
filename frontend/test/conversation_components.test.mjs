@@ -55,6 +55,19 @@ test('conversation messages and inline actions operate independently of the task
     [...document.querySelectorAll('button')].find(button=>button.textContent==='提交调整并重新执行').click();await nextTick();await nextTick();
     assert.equal(revised[0][0],'t');assert.equal(revised[0][1].objective,'新的完整目标');
     assert.equal(revised[0][1].outputs[0].path,'report.md');assert.equal(revised[0][2],true);
+    props.turns = [
+      {id:'old',run_id:'old-run',status:'succeeded',execution_summary:{artifacts:[{path:'原排期.md'}]}},
+      {id:'new',run_id:'new-run',status:'succeeded',delivery_artifacts:[{path:'修订计划.md'}],
+        execution_summary:{task_requirements:{outputs:[{path:'原排期.md'}]}}},
+      {id:'cancelled',run_id:'cancelled-run',status:'cancelled',delivery_artifacts:[{path:'未验收.md'}]},
+    ];
+    await nextTick();
+    const deliveryButtons = [...document.querySelectorAll('.delivery-attachments button')];
+    assert.deepEqual(deliveryButtons.map(button => button.textContent.trim()), ['↓ 原排期.md','↓ 修订计划.md']);
+    deliveryButtons.forEach(button => button.click());
+    assert.deepEqual(downloads.slice(1), [
+      {runId:'old-run',path:'原排期.md'}, {runId:'new-run',path:'修订计划.md'},
+    ]);
     app.unmount();
     const splitProps=reactive({inspectorOpen:true});
     app=createApp({render:()=>h(SplitWorkspace,splitProps,{default:()=>h('section','对话'),inspector:()=>h('aside','任务')})}); app.mount('#app');

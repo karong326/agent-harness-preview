@@ -693,3 +693,158 @@ def test_archive_only_preservation_keeps_prior_content_requirement_identity_and_
     assert new['superseded']==[]
     assert any(item['topic']=='旧稿归档' for item in new['active'])
     assert new['request_history'][-1]['text']==request
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("old_exists", [False, True])
+async def test_withdrawn_revision_output_cannot_return_through_planner_or_contract(old_exists, tmp_path):
+    from test_conversation_service import ServiceRepository, HarnessSpy, build_service
+    from agent_harness.artifacts.workspace import Workspace
+    from agent_harness.conversations.task_requirements import TaskRequirements
+    from agent_harness.tasks.work_contract import install_file_policy, preserved_findings
+
+    repo, harness = ServiceRepository(), HarnessSpy()
+    user, cid = repo.user_id, repo.conversation.id
+    workspace = Workspace(tmp_path / "prior" / "workspace")
+    workspace.write("附表.md", "保留")
+    if old_exists:
+        workspace.write("原排期.md", "历史草稿")
+    first = "交付原排期.md。另交付附表.md。"
+    change = "取消上一轮的原排期.md交付要求，本次交付修订计划.md。"
+    old_outputs = [{"path": "原排期.md"}, {"path": "附表.md", "condition": "exact", "expected": "保留"}]
+    source = await repo.allocate_turn(user, cid, "old", first, execution_summary={
+        "_request_requirements": TaskRequirements(objective=first, outputs=old_outputs).model_dump(mode="json"),
+        "_request_task": {"checks": [{"path": row["path"]} for row in old_outputs],
+            "work_contract": {"revision": 1, "active": [
+                {"id": "old", "topic": "原排期", "quote": "交付原排期.md。"},
+                {"id": "keep", "topic": "附表", "quote": "另交付附表.md。"},
+                {"id": "cross-check", "topic": "口径核对", "quote": "参考原排期.md并核对全部业务日期。"},
+            ], "files": {"原排期.md": {"mode": "create"}, "附表.md": {"mode": "create"}}}},
+    })
+    source.run_id, source.status = "history", "succeeded"
+    prior = harness.inspect
+    harness.inspect = lambda run_id: (
+        {"run_id": run_id, "status": "succeeded", "artifacts": workspace.manifest(),
+         "task": {"user_id": str(user), "checks": [{"path": row["path"]} for row in old_outputs]}}
+        if run_id == source.run_id else prior(run_id))
+    service = build_service(repo, harness)
+    plans = []
+
+    def planner(payload):
+        plans.append(payload)
+        return {"outputs": [{"path": "原排期.md"}, {"path": "修订计划.md"}], "work_delta": {
+            "requirements": [{"topic": "修订计划", "quote": change}],
+            "file_changes": [{"path": "原排期.md", "mode": "preserve", "quote": change},
+                             {"path": "修订计划.md", "mode": "create", "quote": change}],
+        }}
+
+    planner.supports_work_contract = True
+    service.requirements_provider = planner
+    turn = await service.revise_turn(user, cid, source.id, "revision", TaskRequirements(objective=change, mode="task"))
+    await service.wait(turn.id)
+    task, = harness.created
+    assert "原排期.md" not in {row["path"] for row in plans[0]["requirements"]["outputs"]}
+    assert {row.path for row in task.checks} == {"修订计划.md", "附表.md"}
+    assert any(row.path == "附表.md" and row.kind == "sha256" for row in task.checks)
+    assert "原排期.md" not in task.work_contract["files"]
+    assert {row["id"] for row in task.work_contract["active"]}.isdisjoint({"old"})
+    assert {row["id"] for row in task.work_contract["active"]}.issuperset({"keep", "cross-check"})
+    final_area = Workspace(tmp_path / "current" / "workspace")
+    final_area.write("附表.md", "保留")
+    install_file_policy(final_area, task.work_contract)
+    final_area.path("附表.md").write_text("被替换", encoding="utf-8")
+    assert not preserved_findings(final_area)[0].passed
+    assert workspace.path("原排期.md").is_file() == old_exists
+
+
+@pytest.mark.anyio
+async def test_ambiguous_withdrawal_stays_pending_before_run():
+    from test_conversation_service import ServiceRepository, HarnessSpy, build_service
+    from agent_harness.conversations.task_requirements import TaskRequirements
+    repo, harness = ServiceRepository(), HarnessSpy()
+    run = build_service(repo, harness)
+    user, cid = repo.user_id, repo.conversation.id
+    first = TaskRequirements(objective="交付两份文档", outputs=[{"path": "a.md"}, {"path": "b.md"}])
+    old = await repo.allocate_turn(user, cid, "old", first.objective,
+        execution_summary={"_request_requirements": first.model_dump(mode="json")})
+    old.status = "failed"
+    new = await run.revise_turn(user, cid, old.id, "new", TaskRequirements(objective="取消旧稿交付。", mode="task"))
+    await run.wait(new.id)
+    live = await run.get_turn(user, new.id)
+    assert live.status == "waiting" and not harness.created
+    assert "a.md" in live.answer and "b.md" in live.answer
+
+
+def test_explicit_preserve_missing_file_fails_closed(tmp_path):
+    from agent_harness.artifacts.workspace import Workspace
+    from agent_harness.tasks.work_contract import install_file_policy
+    with pytest.raises(ValueError, match="要求保留的交付物缺失"):
+        install_file_policy(Workspace(tmp_path / "workspace"), {"files": {"保留稿.md": {"mode": "preserve"}}})
+
+
+@pytest.mark.parametrize("first_kind", ["missing", "metadata_ref", "bad_repair", "real_defect"])
+def test_financial_review_repairs_only_invalid_slots(first_kind):
+    import json
+    from agent_harness.validation.checks import ReviewProtocolError, invoke_review
+    from test_harness import ScriptModel, action
+
+    def item(ref="A1L2", *, defect=False):
+        return {"status": "defect" if defect else "satisfied",
+                "evidence_refs": [ref],
+                "feedback": "已核对汇总行",
+                "correction": "按原退款记录修正金额" if defect else ""}
+
+    initial = {"C1": item(defect=first_kind=="real_defect"), "C3": item()}
+    if first_kind != "missing":
+        initial["C2"] = item("source_tables")
+    repair = {"C2": item("source_value_states" if first_kind=="bad_repair" else "A1L3")}
+    calls, schemas = [], []
+
+    class Reviewer(ScriptModel):
+        def with_structured_output(self, schema, **kwargs):
+            schemas.append(schema)
+            return self
+
+        def invoke(self, prompt, **kwargs):
+            calls.append(prompt)
+            args = {"results": initial if len(calls)==1 else repair}
+            raw = action("ContractContentReview", args, f"review-{len(calls)}")
+            try:
+                parsed, error = schemas[-1].model_validate(args), None
+            except ValueError as failure:
+                parsed, error = None, failure
+            return {"raw": raw, "parsed": parsed, "parsing_error": error}
+
+    model = Reviewer(responses=[])
+    payload = {
+        "objective": "核对退款金额、笔数及入账范围",
+        "work_contract": {"active": [
+            {"id": "amount", "quote": "核对退款金额"},
+            {"id": "count", "quote": "核对退款笔数"},
+            {"id": "scope", "quote": "核对入账范围"},
+        ]},
+        "artifact_content": {"refund-check.xlsx": {"content": "月份 笔数 金额\n03 4 24.00\n04 3 12.00"}},
+        "source_tables": [{"path": "refund_events.csv", "complete": True}],
+        "source_value_states": {"refund_events.csv": {"status": "available"}},
+    }
+    events = []
+    run = lambda: invoke_review(model, "Review\n"+json.dumps(payload),
+        lambda kind, **data: events.append((kind, data)), grounded=True)
+    if first_kind=="bad_repair":
+        with pytest.raises(ReviewProtocolError, match="source_value_states"):
+            run()
+    else:
+        review = run()
+        assert review.passed == (first_kind != "real_defect")
+        if first_kind=="real_defect":
+            assert any(not f.passed and "修正金额" in f.feedback for f in review.findings)
+    assert len(calls) == 2
+    assert list(schemas[-1].model_fields["results"].annotation.model_fields) == ["C2"]
+    header, wire = calls[-1].split("\n", 1)
+    repaired = json.loads(wire)
+    assert [entry["id"] for entry in repaired["review_requirements"]] == ["C2"]
+    assert set(repaired["review_repair"]) == {"C2"}
+    assert "A1L3" in repaired["artifact_content"]["refund-check.xlsx"]["content"]
+    assert "A1L3" in repaired["review_reference_examples"]["C2"]["artifact_line_examples"]
+    assert "C2" in header
+    assert "source_tables" in repaired["review_repair"]["C2"] or first_kind=="missing"
+    assert next(data for kind,data in events if kind=="review_retry")["remaining_count"]==1

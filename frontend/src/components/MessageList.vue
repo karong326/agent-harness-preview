@@ -42,7 +42,7 @@ const conditionLabel = value => ({exists:'文件存在',contains:'包含指定�
         <div v-if="turn.answer && !turn.execution_summary?.pending_input" class="answer markdown" v-html="renderMarkdown(publicTurnAnswer(deliveryAnswer(turn)))" />
         <p v-else-if="!turn.execution_summary?.pending_input" class="answer pending-answer">{{ turn.status === 'waiting' ? '等待人工输入或审批' : turn.status === 'failed' ? '本轮失败' : '处理中…' }}</p>
       </div>
-      <div v-if="turn.status === 'succeeded' && attachments(turn).length" class="delivery-attachments" aria-label="本次交付文件">
+      <div v-if="turn.status === 'succeeded' && turn.run_id && attachments(turn).length" class="delivery-attachments" aria-label="本次交付文件">
         <button v-for="item in attachments(turn)" :key="item.path" type="button" @click="$emit('download',{runId:turn.run_id,path:item.path})">↓ {{ item.path }}</button>
       </div>
       <div v-if="turn.status === 'waiting'" class="inline-interactions">

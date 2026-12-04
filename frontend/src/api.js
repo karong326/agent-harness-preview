@@ -34,8 +34,11 @@ export function createApi({storage = globalThis.sessionStorage, fetchImpl = glob
     }
     if (!response.ok) {
       const data = await response.json().catch(() => ({}));
-      const error = new Error(typeof data.detail === 'string' ? data.detail : `请求失败 (${response.status})`);
+      const detail = data.detail;
+      const message = typeof detail === 'string' ? detail : detail?.message;
+      const error = new Error(typeof message === 'string' ? message : `请求失败 (${response.status})`);
       error.status = response.status;
+      if (typeof detail?.code === 'string') error.code = detail.code;
       throw error;
     }
     if (response.status === 204) return null;

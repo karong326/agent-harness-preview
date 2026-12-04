@@ -270,8 +270,11 @@ def prepare_review_repair(schema,raw,*,validate_slot=None,errors=None):
         except (KeyError,ValueError,TypeError) as error:
             missing.append(key)
             if errors is not None:
-                reason=error.errors(include_input=False)[0]['msg'] if hasattr(error,'errors') else str(error)
-                errors[key]=reason[:240]
+                if isinstance(error, KeyError):
+                    reason = '未返回该判断项'
+                else:
+                    reason = error.errors(include_input=False)[0]['msg'] if hasattr(error,'errors') else str(error)
+                errors[key] = reason[:360]
     if not missing:return None
     try:
         partial={'results':valid}

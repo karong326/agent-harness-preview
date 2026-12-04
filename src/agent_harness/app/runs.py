@@ -126,13 +126,19 @@ def create_run_router(harness) -> APIRouter:
     @router.get("/runs/{run_id}/artifacts/{path:path}")
     def artifact(run_id: str, path: str,
                  user: AuthenticatedUser = Depends(require_user)):
-        require_owned_run(harness, run_id, user)
+        inspected = require_owned_run(harness, run_id, user)
         try:
-            file = Workspace(harness.ledger.artifact_root(run_id)).path(path)
+            workspace = Workspace(harness.ledger.artifact_root(run_id))
+            file = workspace.path(path)
             if not file.is_file():
                 raise ValueError("找不到文件")
         except ValueError as error:
             raise HTTPException(404, str(error)) from error
+        if inspected.get('verified_artifacts') is not None:
+            relative_path = file.relative_to(workspace.root).as_posix()
+            accepted = next((item for item in inspected['verified_artifacts'] if item.get('path') == relative_path), None)
+            if accepted and accepted.get('sha256') != workspace.describe(file)['sha256']:
+                raise HTTPException(409, "文件与验收时的指纹不一致")
         return FileResponse(file, filename=file.name)
 
     @router.put("/runs/{run_id}/artifacts/{path:path}")

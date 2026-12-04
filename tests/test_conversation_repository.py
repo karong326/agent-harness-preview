@@ -872,3 +872,59 @@ async def test_latest_family_source_keeps_failed_planning_requirements_and_owner
     assert selected.id==no_run.id
     assert selected.execution_summary['_request_requirements']['objective']=='Customer copy without personal hours'
     assert await repo.latest_family_source(users.bob.id,conversation.id,root,current.turn_number) is None
+
+
+@pytest.mark.anyio
+async def test_action_confirmation_is_specific_to_target_and_current_version(repo, users):
+    from agent_harness.conversations.task_requirements import TaskRequirements
+    from agent_harness.conversations.confirmations import confirmation_items
+    user=users.alice.id
+    conversation=await repo.create_conversation(user)
+    raw=TaskRequirements(objective="Wait for my approval before sending prices.csv to finance.").model_dump(mode="json")
+    turn=await repo.allocate_turn(user,conversation.id,"action-scope",raw["objective"],
+        execution_summary={"_request_requirements":raw})
+    items=confirmation_items(turn)
+    item=items[0]
+    pending={"id":"q","value":{"type":"question","question":item["question"]},
+             "confirmation_id":item["id"],"requirements_version":1,"action_scope":item["action_scope"]}
+    await repo.complete_turn(user,turn.id,item["question"],status="waiting",
+        execution_summary={"pending_input":pending,"_confirmation_items":items})
+    assert await repo.consume_clarification(user,conversation.id,turn.id,"q","not yet") is None
+    saved=await repo.consume_clarification(user,conversation.id,turn.id,"q","approve",
+        requirements=TaskRequirements(objective="approve",inputs={"prices.csv":"price: 99"}))
+    assert saved.execution_summary["requirements_version"]==2
+    assert confirmation_items(saved)[0]["status"]=="pending"
+    assert await repo.consume_clarification(user,conversation.id,turn.id,"q","approve") is None
+
+
+@pytest.mark.anyio
+async def test_denial_is_single_use_and_durable_without_intake_restart(repo,users):
+    from agent_harness.conversations.confirmations import confirmation_items
+    user=users.alice.id
+    c=await repo.create_conversation(user)
+    t=await repo.allocate_turn(user,c.id,'deny-scope','执行前请和我确认首批范围，得到我的同意后再运行。')
+    items=confirmation_items(t)
+    item=items[0]
+    pending={"id":"q","value":{"type":"question","question":item["question"]},"confirmation_id":item["id"],
+             "confirmation_kind":"action","requirements_version":1,"action_scope":item.get("action_scope")}
+    await repo.complete_turn(user,t.id,item["question"],status="waiting",execution_summary={"_confirmation_items":items,"pending_input":pending})
+    result=await repo.consume_clarification(user,c.id,t.id,"q","不同意，先别执行。")
+    assert result.status=="cancelled" and result.run_id is None
+    assert result.execution_summary["confirmation_denial"]["answer"]=="不同意，先别执行。"
+    assert result.execution_summary["_confirmation_items"][0]["status"]=="denied"
+    assert not result.execution_summary.get("_intake_resume_pending") and not result.execution_summary.get("pending_input")
+
+@pytest.mark.anyio
+async def test_progress_update_does_not_wait_on_the_conversation_event_lock(repo, users):
+    from agent_harness.conversations.models import Conversation
+
+    user = users.alice.id
+    conversation = await repo.create_conversation(user)
+    turn = await repo.allocate_turn(user, conversation.id, "stop-progress", "Stop this run")
+    payload = {"stage": "control", "status": "completed"}
+    async with repo.database.sessions.begin() as event_transaction:
+        await event_transaction.get(Conversation, conversation.id, with_for_update=True)
+        await asyncio.wait_for(repo.append_turn_progress(user, turn.id, payload), timeout=2)
+
+    saved = await repo.get_owned_turn(user, turn.id, conversation.id)
+    assert saved.execution_summary["progress"] == [payload]

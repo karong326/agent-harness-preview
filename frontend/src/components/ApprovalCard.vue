@@ -20,7 +20,16 @@ async function decide(value) {
 <template>
   <section class="approval-card" :aria-label="preview.title">
     <h4>{{ preview.title }}</h4>
-    <p v-if="request.value?.question">{{ request.value.question }}</p>
+    <p v-if="request.value?.question" class="approval-question">{{ request.value.question }}</p>
+    <div v-if="request.value?.plan" class="confirmation-plan">
+      <p><strong>目标</strong> {{ request.value.plan.goal }}</p>
+      <strong>步骤</strong>
+      <ol><li v-for="(step, index) in request.value.plan.steps" :key="index">{{ step }}</li></ol>
+      <strong>预期产物</strong>
+      <ul><li v-for="(output, index) in request.value.plan.outputs" :key="index">{{ output }}</li></ul>
+      <strong>验收方式</strong>
+      <ul><li v-for="(check, index) in request.value.plan.acceptance" :key="index">{{ check }}</li></ul>
+    </div>
     <p v-if="preview.notice">{{ preview.notice }}</p>
     <ul v-if="preview.items.length">
       <li v-for="(item, index) in preview.items" :key="index">
@@ -40,3 +49,7 @@ async function decide(value) {
     <p v-if="error" role="alert" class="form-error">{{ error }}</p>
   </section>
 </template>
+
+<style scoped>
+.approval-question { white-space: pre-wrap; }
+</style>

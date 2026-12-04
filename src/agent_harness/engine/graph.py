@@ -117,7 +117,8 @@ def build_graph(agent, task, workspace, settings, emit, saver, reviewer=None, *,
             emit("phase", phase="failed", reason=finding.feedback)
             return {"phase": "failed", "review": review, "artifacts": workspace.manifest()}
         artifacts = workspace.manifest()
-        emit("phase", phase="succeeded", artifacts=artifacts)
+        emit("phase", phase="succeeded", artifacts=artifacts,
+             verified_artifacts=[item for item in expected.values() if item is not None])
         return {"phase": "succeeded", "artifacts": artifacts}
 
     def fail(state: RunState):

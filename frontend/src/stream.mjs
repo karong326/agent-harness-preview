@@ -30,6 +30,9 @@ export class ConversationProjection {
     const previous = this.turns.get(turn.id);
     this.turns.set(turn.id, previous ? {
       ...previous, ...turn,
+      run_id: previous.delivered ? previous.run_id ?? turn.run_id : turn.run_id ?? previous.run_id,
+      delivery_artifacts: previous.delivered && previous.status === 'succeeded' && Array.isArray(previous.delivery_artifacts)
+        ? previous.delivery_artifacts : turn.delivery_artifacts ?? previous.delivery_artifacts,
       answer: previous.answer || turn.answer,
       status: previous.answer || previous.status !== 'running' ? previous.status : turn.status,
       delivered: previous.delivered || false,
@@ -53,7 +56,7 @@ export class ConversationProjection {
     this.cursor = id;
     const data = event.data || {};
     const turnId = event.turn_id;
-    const runId = event.run_id;
+    const runId = event.run_id || (event.type === 'delivery' ? data.run_id : null);
     let turn;
     if (turnId) {
       turn = this.turns.get(turnId) || {id: turnId, question: '', answer: '', status: 'running', run_id: runId || null};

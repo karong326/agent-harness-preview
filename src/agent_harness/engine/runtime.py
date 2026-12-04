@@ -358,9 +358,16 @@ class Harness:
             report=artifact_report(Task.model_validate(record['task']),Workspace(self.ledger.artifact_root(run_id)))
             self.ledger.emit(run_id,'public_report',**report)
         failure=self.ledger.latest_event_of_kind(run_id,'error')
+        verified = None
+        if record['status']=='succeeded' and phase and phase['data'].get('phase')=='succeeded':
+            snapshot = phase['data'].get('verified_artifacts', phase['data'].get('artifacts'))
+            required = {item['path'] for item in record['task']['checks'] if item.get('path')}
+            if snapshot is not None:
+                verified = [item for item in snapshot if item.get('path') in required]
         return {"run_id": run_id, "status": record["status"], "task": record["task"],
                 "failure":(failure or {}).get('data'),
                 "artifacts": Workspace(self.ledger.artifact_root(run_id)).manifest(),
+                "verified_artifacts": verified,
                 "public_report":report if record['status']=='succeeded' else None,
                 "review_retryable":retryable,
                 "review":(review or {}).get('data')}

@@ -187,3 +187,18 @@ test('transient disconnect reports reconnection then clears connection state wit
  });
  assert.deepEqual(states,['disconnected','connected']);assert.equal(calls,2);
 });
+
+test('delivered revision keeps its Run and files after a delayed revise acknowledgement', () => {
+  const state = new ConversationProjection();
+  const files = [{path:'修订计划.md',sha256:'checked'}];
+  state.add(event(1, 'delivery', 'revision', null, {
+    run_id:'revision-run', status:'succeeded', artifacts:files,
+  }));
+  assert.equal(state.turns.get('revision').run_id, 'revision-run');
+  state.mergeTurn({id:'revision',run_id:null,status:'routing',delivery_artifacts:null,
+    execution_summary:{task_requirements:{outputs:[{path:'原排期.md'}]}}});
+  const turn = state.turns.get('revision');
+  assert.equal(turn.status, 'succeeded');
+  assert.equal(turn.run_id, 'revision-run');
+  assert.deepEqual(turn.delivery_artifacts, files);
+});

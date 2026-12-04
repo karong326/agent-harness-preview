@@ -431,7 +431,7 @@ class ConversationRepository:
             turn.status = status
             turn.evidence_snapshot = evidence_snapshot
             requirements={key:value for key,value in (turn.execution_summary or {}).items()
-                          if key in {'task_requirements','_request_task','_request_requirements','_planning_request','_supplied_input_paths','progress','revision_of','task_of','_clarification_answers','requirements_version','_human_inputs','artifact_source'}}
+                          if key in {'task_requirements','_request_task','_request_requirements','_planning_request','_supplied_input_paths','_withdrawn_outputs','progress','revision_of','task_of','_clarification_answers','_confirmation_items','_confirmation_receipts','confirmation_denial','requirements_version','_human_inputs','artifact_source'}}
             turn.execution_summary = {**requirements,**(execution_summary or {})} if requirements else execution_summary
             turn.error = error
             conversation = await session.get(Conversation, turn.conversation_id)
@@ -439,7 +439,7 @@ class ConversationRepository:
                 conversation.updated_at = now
             return turn
 
-    async def update_intake(self, user_id, turn_id, raw, public):
+    async def update_intake(self, user_id, turn_id, raw, public, *, withdrawn_outputs=None):
         async with self.database.sessions.begin() as session:
             turn = await session.scalar(select(ChatTurn).join(Conversation).where(
                 ChatTurn.id == turn_id, Conversation.user_id == user_id,
@@ -447,7 +447,8 @@ class ConversationRepository:
             if turn is None or turn.run_id:
                 raise ValueError('创建运行后不能更改任务受理要求')
             turn.execution_summary = {**(turn.execution_summary or {}),
-                '_request_requirements':raw, 'task_requirements':public}
+                '_request_requirements':raw, 'task_requirements':public,
+                **({'_withdrawn_outputs':withdrawn_outputs} if withdrawn_outputs is not None else {})}
 
     async def consume_clarification(self, user_id, conversation_id, turn_id, request_id, answer, *, requirements=None):
         '原子认领当前用户的待答问题；过期或重复答复不能重新启动工作。'
@@ -462,6 +463,28 @@ class ConversationRepository:
             pending = summary.get('pending_input')
             if not pending or pending['id'] != request_id:
                 return None
+            from agent_harness.conversations.confirmations import confirmation_items, record_confirmation
+            if pending.get('confirmation_id'):
+                stored = next((x for x in summary.get('_confirmation_items',[]) if x['id']==pending['confirmation_id']),None)
+                if stored is None or any(stored.get(k)!=pending.get(k) for k in ('action_scope','plan_digest')):
+                    return None
+                summary['_confirmation_items'] = confirmation_items(turn,summary)
+            if not record_confirmation(summary, pending, answer):
+                return None
+            if pending.get('confirmation_id'):
+                item=next(x for x in summary['_confirmation_items'] if x['id']==pending['confirmation_id'])
+                receipt={'confirmation_id':item['id'],'kind':item['kind'],'version':item['version'],'status':item['status']}
+                summary['_confirmation_receipts']={**summary.get('_confirmation_receipts',{}),request_id:receipt}
+                if item['status']=='denied':
+                    summary.pop('pending_input')
+                    summary.pop('_intake_resume_pending',None)
+                    summary['confirmation_denial']={'confirmation_id':item['id'],'requirements_version':item['version'],
+                        'question':pending['value']['question'],'answer':answer}
+                    turn.execution_summary=summary
+                    turn.status='cancelled'
+                    turn.answer='已记录你的拒绝，本轮已停止。你的答复：'+answer
+                    turn.answer_at=turn.updated_at=utc_now()
+                    return turn
             if not summary.get('_request_requirements') and summary.get('task_of'):
                 root_id = UUID(summary['task_of']['turn_id'])
                 candidates = (await session.scalars(select(ChatTurn).join(Conversation).where(
@@ -494,13 +517,20 @@ class ConversationRepository:
                     'quality_requirements':requirements.quality_requirements or original.quality_requirements})
                 summary['_request_requirements'] = merged.model_dump(mode='json')
                 summary['task_requirements'] = {**merged.model_dump(mode='json'), 'inputs':list(merged.inputs)}
-                summary['requirements_version'] = summary.get('requirements_version',1) + 1
+                if merged != original:
+                    summary['requirements_version'] = summary.get('requirements_version',1) + 1
+                    summary.pop('_request_task',None)
             summary.pop('pending_input')
             # 持久回执可在当前用户的继续任务启动前发生崩溃时保留。
             # complete_turn 会在下次等待或终态结果中有意移除该回执。
             summary['_intake_resume_pending'] = True
-            summary['_clarification_answers'] = [*summary.get('_clarification_answers', []),
-                {'question': pending['value']['question'], 'answer': answer}]
+            action_receipt = any(item['id']==pending.get('confirmation_id') and item['kind'] in {'action','plan'}
+                                 for item in summary.get('_confirmation_items', []))
+            if not action_receipt:
+                summary['_clarification_answers'] = [*summary.get('_clarification_answers', []),
+                    {'question': pending['value']['question'], 'answer': answer}]
+            if summary.get('_confirmation_items'):
+                summary['_confirmation_items'] = confirmation_items(turn,summary)
             turn.execution_summary = summary
             turn.status = 'routing'
             turn.answer = None
@@ -524,10 +554,12 @@ class ConversationRepository:
 
     async def append_turn_progress(self, user_id: UUID, turn_id: UUID, payload: JsonObject) -> None:
         '在当前用户轮次上持久化有限公开活动，供刷新与重放。'
+        # The progress write owns only a turn's non-key fields. Event writers
+        # hold the parent conversation lock while inserting a turn reference.
         async with self.database.sessions.begin() as session:
             turn = await session.scalar(select(ChatTurn).join(Conversation).where(
                 ChatTurn.id == turn_id, Conversation.user_id == user_id,
-                Conversation.deleted_at.is_(None)).with_for_update())
+                Conversation.deleted_at.is_(None)).with_for_update(of=ChatTurn, key_share=True))
             if turn is None:
                 return
             summary = dict(turn.execution_summary or {})

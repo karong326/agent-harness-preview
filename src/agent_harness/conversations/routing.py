@@ -16,23 +16,13 @@ from agent_harness.conversations.contracts import (
 
 
 def explicit_clarification(message: str) -> RouteDecision | None:
-    """Honor a direct request to ask the user and wait before execution."""
-    ask = re.search(
-        r'(?:^|[\n。！？；，;,!?])\s*'
-        r'(?:必须先|务必先|请先|先)(?:向我(?:询问|确认)|询问我|问我|跟我确认)'
-        r'(?P<subject>[^。！？；;，,\n]{0,60}?)(?=并(?:且)?(?:请)?等|[。！？；;，,\n]|$)',
-        message,
-    )
-    if ask is None:
-        return None
-    wait = re.search(r'等待(?:我的|我)(?:答复|回答|回复|确认)|等(?:到)?我(?:答复|回答|回复|确认)',
-                     message[ask.end():])
-    if wait is None:
-        return None
-    subject = ask.group('subject').strip()
-    question = f'执行前，请确认{subject}。' if subject else '执行前，请补充你希望先确认的关键条件。'
-    return RouteDecision(route='clarify', reason='用户明确要求先询问并等待答复',
-                         clarification_question=question)
+    """Recognize the first explicit prerequisite for callers inspecting one message."""
+    from agent_harness.conversations.confirmations import directives
+    first = next(directives(message), None)
+    if first is not None:
+        return RouteDecision(route='clarify', reason='用户明确要求执行前确认',
+                             clarification_question=first[2])
+    return None
 
 
 class RouteClassifier:

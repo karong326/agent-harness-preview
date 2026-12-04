@@ -143,7 +143,7 @@ class AuditMiddleware(AgentMiddleware):
                         if 'enable_thinking' in extra:
                             model_settings['extra_body']={**extra,**model_settings.get('extra_body',{}),'enable_thinking':False}
                         request=request.override(tools=planner,tool_choice={'type':'function','function':{'name':'write_todos'}},model_settings=model_settings,
-                            system_message=system.model_copy(update={'content':str(system.content)+'\n现在使用 write_todos 发布简短的当前工作计划。根据实际请求编写用户易读的步骤。这一步仅作准备；不要执行工作或询问常规配置问题。发布计划后，所有已授权工具均可使用。在用户要求的依赖节点安排必要的人工决策。'}))
+                            system_message=system.model_copy(update={'content':str(system.content)+'\n现在使用 write_todos 发布简短的当前工作计划。根据冻结任务写出用户能核对的目标、步骤、预期产物和验收方式。这一步仅作准备；不要执行工作或询问常规配置问题。发布计划后，所有已授权工具均可使用。在用户要求的依赖节点安排必要的人工决策。'}))
                 # 否则协调执行者可能反复查询或委派同类只读调查，
                 # 耗尽整次运行的预算。
                 # 保留不同读取工具的可用性，但同一工具反复使用后

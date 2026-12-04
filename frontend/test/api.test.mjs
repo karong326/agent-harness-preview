@@ -90,3 +90,17 @@ test('artifact upload sends original bytes with owner token before execution', a
   assert.equal(uploaded.body, file);
   assert.equal(uploaded.headers.Authorization, 'Bearer secret');
 });
+
+test('structured clarification errors preserve the reason shown to the user', async () => {
+  const api = createApi({
+    storage: null,
+    fetchImpl: async () => new Response(JSON.stringify({detail: {
+      code: 'confirmation_stale', message: '当前确认已更新，请使用最新确认问题。',
+    }}), {status: 409}),
+  });
+  await assert.rejects(api('/api/confirmation'), {
+    message: '当前确认已更新，请使用最新确认问题。',
+    code: 'confirmation_stale',
+    status: 409,
+  });
+});

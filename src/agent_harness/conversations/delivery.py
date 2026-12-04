@@ -12,13 +12,25 @@ def delivered_artifacts(inspected):
             and (item['path'] in outputs if outputs else item['path'] not in inputs)]
 
 
+def accepted_artifacts(inspected):
+    """Use the verified manifest and the current Run's declared output paths."""
+    if inspected.get('status') != 'succeeded':
+        return []
+    verified = inspected.get('verified_artifacts')
+    if verified is None:
+        return delivered_artifacts(inspected)  # Older ledgers may only have a live workspace manifest.
+    outputs = {item['path'] for item in (inspected.get('task') or {}).get('checks', [])
+               if item.get('path')}
+    return [item for item in verified if item.get('path') in outputs]
+
+
 def run_delivery(inspected, *, rejected=False):
     '将权威运行状态转换为面向用户的清晰说明。'
     status = inspected.get("status")
     if status == 'cancelled':
         return '已停止本轮任务，不再开展后续操作。已经发生的操作不会自动撤销；本轮结果未作为验收交付。你可以补充或调整要求，发起关联的新任务。'
     if status == "succeeded":
-        paths = [item['path'] for item in delivered_artifacts(inspected)]
+        paths = [item['path'] for item in accepted_artifacts(inspected)]
         report=inspected.get('public_report') or {}
         if report.get('summary'):
             rows=[report['summary']]

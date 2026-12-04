@@ -10,10 +10,11 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, field_serializer
+from pydantic import BaseModel, ConfigDict, Field, computed_field, field_serializer
 
 from agent_harness.auth.contracts import AuthenticatedUser
 from agent_harness.auth.router import require_user
+from agent_harness.conversations.confirmations import ConfirmationError
 from agent_harness.conversations.service import ConversationNotFound, TurnNotFound
 from agent_harness.conversations.task_requirements import TaskRequirements
 
@@ -73,6 +74,14 @@ class TurnResponse(BaseModel):
     question_at: datetime
     answer_at: datetime | None
     human_responses: list[dict[str, object]] = Field(default_factory=list)
+
+    @computed_field
+    @property
+    def delivery_artifacts(self) -> list[dict[str, object]] | None:
+        summary = self.execution_summary or {}
+        if self.status != 'succeeded' or not self.run_id or summary.get('run_id') != self.run_id:
+            return None
+        return summary.get('artifacts')
 
     @field_serializer('execution_summary')
     def public_execution_summary(self,value):
@@ -271,6 +280,9 @@ def create_conversation_router() -> APIRouter:
                 return await service.resume_turn(user.id, conversation_id, turn_id,
                     body.decision, requirements=body.requirements)
             return await service.resume_turn(user.id, conversation_id, turn_id, body.decision)
+        except ConfirmationError as exc:
+            status = 422 if exc.code == 'confirmation_ambiguous' else 409
+            raise HTTPException(status, {'code':exc.code,'message':str(exc)}) from exc
         except TurnNotFound as exc:
             raise HTTPException(404, '未找到等待中的轮次') from exc
         except ValueError as exc:

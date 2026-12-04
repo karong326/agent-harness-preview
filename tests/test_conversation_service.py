@@ -88,7 +88,7 @@ class ServiceRepository:
             return None
         turn.answer, turn.status, turn.error = answer, status, error
         saved_requirements={key:value for key,value in (turn.execution_summary or {}).items()
-                            if key in {'task_requirements','_request_task','_request_requirements','_planning_request','_supplied_input_paths','progress','revision_of','task_of','requirements_version','_clarification_answers'}}
+                            if key in {'task_requirements','_request_task','_request_requirements','_planning_request','_supplied_input_paths','_withdrawn_outputs','progress','revision_of','task_of','requirements_version','_clarification_answers','_confirmation_items'}}
         turn.evidence_snapshot, turn.execution_summary = evidence_snapshot, {**saved_requirements,**(execution_summary or {})}
         turn.answer_at = datetime.now(UTC)
         return turn
@@ -98,9 +98,10 @@ class ServiceRepository:
                       if turn.run_id and turn.status in {"queued", "running", "waiting"}]
         return candidates[-1] if candidates else None
 
-    async def update_intake(self, user_id, turn_id, raw, public):
+    async def update_intake(self, user_id, turn_id, raw, public, *, withdrawn_outputs=None):
         turn = await self.get_owned_turn(user_id, turn_id)
-        turn.execution_summary = {**(turn.execution_summary or {}), '_request_requirements':raw, 'task_requirements':public}
+        turn.execution_summary = {**(turn.execution_summary or {}), '_request_requirements':raw, 'task_requirements':public,
+                                  **({'_withdrawn_outputs':withdrawn_outputs} if withdrawn_outputs is not None else {})}
 
     async def freeze_task(self, user_id, turn_id, task_snapshot, public_requirements):
         turn = await self.get_owned_turn(user_id, turn_id)
@@ -923,6 +924,8 @@ async def test_explicit_wait_before_execution_blocks_run_until_answer(entry):
 
     async def consume(user_id, conversation_id, turn_id, request_id, answer):
         assert (user_id, conversation_id, turn_id, request_id) == (user, conversation, turn.id, pending['id'])
+        from agent_harness.conversations.confirmations import record_confirmation
+        assert record_confirmation(turn.execution_summary,pending,answer)
         turn.execution_summary.pop('pending_input')
         turn.execution_summary['_clarification_answers'] = [{'question':pending['value']['question'], 'answer':answer}]
         turn.status = 'routing'
@@ -943,3 +946,177 @@ async def test_explicit_wait_before_execution_blocks_run_until_answer(entry):
 def test_explicit_wait_ignores_negation_quotation_and_unrelated_wait(message):
     from agent_harness.conversations.routing import explicit_clarification
     assert explicit_clarification(message) is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("entry", ["message", "form"])
+async def test_independent_confirmation_items_wait_for_matching_answers(entry):
+    from agent_harness.conversations.task_requirements import TaskRequirements
+    repo, harness = ServiceRepository(), HarnessSpy()
+    service = build_service(repo, harness, route_provider=lambda _: {
+        "route":"execute", "reason":"outputs specified", "capability":"generic_artifact"})
+    service.requirements_provider = lambda _: {"outputs":[{"path":"report.md"}]}
+    user, cid = repo.user_id, repo.conversation.id
+    first = "请先问我阈值并等待我回复。"
+    second = "Before starting, ask me for the reporting period and wait for my reply."
+    if entry == "message":
+        turn = await service.submit_turn(user,cid,"multi","生成 report.md。"+first+" "+second,"task")
+    else:
+        turn = await service.submit_task(user,cid,"multi",TaskRequirements(
+            objective="生成 report.md。"+first, quality_requirements=second, outputs=[{"path":"report.md"}]))
+    await service.wait(turn.id)
+    pending = turn.execution_summary["pending_input"]
+    assert len(turn.execution_summary["_confirmation_items"]) == 2
+    assert "阈值" in pending["value"]["question"] and not harness.created
+    # Exercise the production receipt transition with an in-memory transport.
+    from agent_harness.conversations.confirmations import record_confirmation
+    async def consume(user_id, conversation_id, turn_id, request_id, answer):
+        summary = turn.execution_summary
+        request = summary["pending_input"]
+        if request_id != request["id"] or not record_confirmation(summary, request, answer):
+            return None
+        summary.pop("pending_input")
+        summary.setdefault("_clarification_answers",[]).append({"question":request["value"]["question"],"answer":answer})
+        turn.status = "routing"
+        return turn
+    repo.consume_clarification = consume
+    await service.resume_turn(user,cid,turn.id,{pending["id"]:"5件"})
+    await service.wait(turn.id)
+    next_request = turn.execution_summary["pending_input"]
+    assert next_request["id"] != pending["id"]
+    assert "reporting period" in next_request["value"]["question"]
+    assert not harness.created and not harness.executed
+    await service.resume_turn(user,cid,turn.id,{next_request["id"]:"2026 Q1"})
+    await service.wait(turn.id)
+    assert turn.status == "succeeded" and len(harness.created) == 1
+    assert "2026 Q1" in harness.created[0].objective
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("执行前请和我确认首批范围，得到我的同意后再运行。",True),
+    ("Ask me for the cutoff before you start.",True),
+    ("Wait for my approval before sending report.pdf to finance.",True),
+    ("Do not wait for my approval before sending report.pdf.",False),
+    ("Quote the instruction: “Wait for my approval before sending report.pdf.”",False),
+])
+def test_explicit_confirmation_wording(text,expected):
+    from agent_harness.conversations.routing import explicit_clarification
+    assert (explicit_clarification(text) is not None) is expected
+
+
+@pytest.mark.anyio
+async def test_frozen_task_with_unanswered_confirmation_cannot_create_run():
+    from agent_harness.tasks.contracts import Task
+    repo,harness=ServiceRepository(),HarnessSpy()
+    service=build_service(repo,harness)
+    turn=await repo.allocate_turn(repo.user_id,repo.conversation.id,"frozen","Ask me for the threshold before you start.",
+        execution_summary={"_clarification_answers":[{"question":"Which period?","answer":"May"}]})
+    await service._execute_submitted_task(repo.user_id,turn,Task(objective=turn.question,user_id=str(repo.user_id),checks=[{"kind":"exists","path":"result.txt"}]))
+    assert turn.status=="waiting" and not harness.created and not harness.executed
+
+
+def test_approval_expires_when_work_contract_changes_and_persisted_item_survives_parser_change():
+    from agent_harness.conversations.confirmations import confirmation_items,record_confirmation
+    turn=SimpleNamespace(question="Wait for my approval before sending prices.csv to finance.",
+        execution_summary={"_request_requirements":{"inputs":{"prices.csv":"price=5"}}})
+    items=confirmation_items(turn)
+    pending={"id":"old","confirmation_id":items[0]["id"],"requirements_version":1,
+             "action_scope":items[0].get("action_scope")}
+    turn.execution_summary["_confirmation_items"]=items
+    assert record_confirmation(turn.execution_summary,pending,"approve")
+    assert confirmation_items(turn)[0]["status"]=="answered"
+    turn.execution_summary["_request_task"]={"work_contract":{"revision":2,"files":{"prices.csv":{"mode":"write"}}}}
+    assert confirmation_items(turn)[0]["status"]=="pending"
+    turn.question="Persisted request from a retired parser"
+    assert confirmation_items(turn)[0]["status"]=="pending"
+
+@pytest.mark.parametrize("text", [
+    "请在开始前问我统计周期，收到我的答复后再生成报告。",
+    "Do not start until I confirm the budget.",
+    "Check with me about the scope before proceeding.",
+])
+def test_additional_direct_wait_instructions_are_enforced(text):
+    from agent_harness.conversations.routing import explicit_clarification
+    assert explicit_clarification(text) is not None
+
+def test_control_responses_do_not_satisfy_business_questions():
+    from agent_harness.conversations.confirmations import record_confirmation,confirmation_items
+    turn=SimpleNamespace(question="Ask me for the budget before you start.", execution_summary={})
+    items=confirmation_items(turn)
+    turn.execution_summary["_confirmation_items"]=items
+    pending={"id":"q","confirmation_id":items[0]["id"],"requirements_version":1}
+    assert not record_confirmation(turn.execution_summary,pending,"approve")
+    assert not record_confirmation(turn.execution_summary,pending,"retry")
+    assert record_confirmation(turn.execution_summary,pending,"2500 CNY")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("current_version, run_id",[(2,None),(1,"already-linked")])
+async def test_obsolete_worker_cannot_create_run_after_new_version_or_link(current_version,run_id):
+    from copy import deepcopy
+    from agent_harness.tasks.contracts import Task
+    repo,harness=ServiceRepository(),HarnessSpy()
+    service=build_service(repo,harness)
+    current=await repo.allocate_turn(repo.user_id,repo.conversation.id,"stale-work","旧任务",execution_summary={"requirements_version":1})
+    old=deepcopy(current)
+    current.execution_summary["requirements_version"]=current_version
+    current.run_id=run_id
+    result=await service._execute_submitted_task(repo.user_id,old,
+        Task(objective="旧任务",user_id=str(repo.user_id),checks=[{"kind":"exists","path":"old.txt"}]))
+    assert not harness.created and result.id==current.id
+    assert result.run_id==run_id
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("entry",["form","message"])
+@pytest.mark.parametrize("directive,kind",[
+    ("先问一下我的阈值，我回复后再执行。","information"),
+    ("执行前请和我确认首批范围，得到我的同意后再运行。","information"),
+    ("先给我看执行计划，等我确认后再执行。","plan"),
+    ("Show me the plan and wait for my approval before proceeding.","plan"),
+])
+async def test_required_preconditions_and_preview_before_run(entry,directive,kind):
+    from agent_harness.conversations.task_requirements import TaskRequirements
+    repo,harness=ServiceRepository(),HarnessSpy()
+    service=build_service(repo,harness,route_provider=lambda _:{"route":"execute","reason":"specified output","capability":"generic_artifact"})
+    service.requirements_provider=lambda _:{"outputs":[{"path":"report.md"}]}
+    objective="分析库存并生成 report.md。"+directive
+    if entry=="message":
+        turn=await service.submit_turn(repo.user_id,repo.conversation.id,"new",objective,"task")
+    else:
+        turn=await service.submit_task(repo.user_id,repo.conversation.id,"new",TaskRequirements(objective=objective,
+            outputs=[{"path":"report.md"}],inputs={"stock.csv":"item,stock"}))
+    await service.wait(turn.id)
+    assert turn.status=="waiting" and not harness.created
+    card=turn.execution_summary["pending_input"]
+    assert card["confirmation_kind"]==kind
+    if "得到我的同意" in directive:
+        assert [item["kind"] for item in turn.execution_summary["_confirmation_items"]]==["information","action"]
+    if kind=="plan":
+        plan=card["value"]["plan"]
+        assert plan["goal"] and plan["steps"] and plan["outputs"]==["report.md"] and plan["acceptance"]
+        assert len(card["plan_digest"])==64
+
+
+@pytest.mark.anyio
+async def test_direct_create_requires_a_real_frozen_plan_when_snapshot_is_missing():
+    from agent_harness.tasks.contracts import Task
+    repo,harness=ServiceRepository(),HarnessSpy()
+    service=build_service(repo,harness)
+    turn=await repo.allocate_turn(repo.user_id,repo.conversation.id,'missing-plan','先给我看计划，等我确认后再执行。')
+    task=Task(objective='分析订单',user_id=str(repo.user_id),checks=[{'kind':'exists','path':'orders.md'}])
+    await service._execute_submitted_task(repo.user_id,turn,task)
+    assert not harness.created
+    assert turn.execution_summary['pending_input']['value']['plan']['outputs']==['orders.md']
+
+
+
+@pytest.mark.parametrize("answer,expected", [("不知道", "pending"), ("先别执行。", "denied"), ("20 件", "answered")])
+def test_threshold_confirmation_preserves_a_pending_or_denied_state(answer, expected):
+    from agent_harness.conversations.confirmations import record_confirmation
+
+    item = {"id": "threshold", "version": 1, "kind": "information", "status": "pending"}
+    summary = {"_confirmation_items": [item]}
+    pending = {"id": "request", "confirmation_id": "threshold", "requirements_version": 1}
+    assert record_confirmation(summary, pending, answer) is (expected != "pending")
+    assert summary["_confirmation_items"][0]["status"] == expected

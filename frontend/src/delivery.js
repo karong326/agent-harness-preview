@@ -1,7 +1,11 @@
+const publicArtifact = item => item?.path && !item.path.startsWith('.harness/');
+
 export function deliveryAttachments(turn) {
-  const expected=new Set((turn.execution_summary?.task_requirements?.outputs || []).map(item=>item.path));
-  return (turn.delivery_artifacts || turn.execution_summary?.artifacts || [])
-    .filter(item=>item?.path && !item.path.startsWith('.harness/') && (!expected.size || expected.has(item.path)));
+  // A completed Run's verified list takes precedence over the intake plan in a delayed turn response.
+  if (Array.isArray(turn.delivery_artifacts)) return turn.delivery_artifacts.filter(publicArtifact);
+  const expected = new Set((turn.execution_summary?.task_requirements?.outputs || []).map(item => item.path));
+  return (turn.execution_summary?.artifacts || [])
+    .filter(item => publicArtifact(item) && (!expected.size || expected.has(item.path)));
 }
 export function deliveryAnswer(turn) {
   const answer=String(turn.answer || '');
